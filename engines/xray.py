@@ -66,3 +66,39 @@ def parse(link):
     if q.get("alpn") and sec == "tls": st["tlsSettings"]["alpn"] = q["alpn"].split(",")
     if net == "grpc": st["grpcSettings"] = {"serviceName": q.get("serviceName") or q.get("path", "")}
     return name or host, host, port, {"tag": "proxy", "protocol": proto, "settings": settings, "streamSettings": st}
+
+def add(text):
+    text, source, n = text.strip(), "", 0
+    if text.startswith("https://"):
+        with urlopen(Request(text, headers={"User-Agent": "v2rayNG"}), timeout=20) as r:
+            raw, info = r.read(2_000_000).decode(), r.headers.get("subscription-userinfo", "")
+        source = text
+        i = dict(p.strip().split("=", 1) for p in info.split(";") if "=" in p)
+        num = lambda k: int(float(i.get(k) or 0))
+        from panel.models import Subscription
+        Subscription.objects.update_or_create(url=source, defaults={"used": num("upload") + num("download"), "total": num("total"), "expire": num("expire")})
+        text = raw if "://" in raw else b64("".join(raw.split()))
+    for line in text.split():
+        try: name, host, port, _ = parse(line)
+        except Exception: continue
+        from panel.models import Server
+        n += Server.objects.get_or_create(link=line, defaults={"name": name[:200], "host": host, "port": port, "sub": source})[1]
+    return n
+
+def score(host, port, tries=5):
+    """TCP connect latency, jitter and failure rate. Lower is better; None means dead."""
+    times = []
+    for _ in range(tries):
+        t = time.monotonic()
+        try:
+            socket.create_connection((host, port), 2).close()
+            times.append((time.monotonic() - t) * 1000)
+        except OSError:
+            pass
+    if not times: return None
+    return round(statistics.median(times) + 2 * statistics.pstdev(times) + 1000 * (1 - len(times) / tries), 1)
+
+def test_all():
+    from panel.models import Server
+    for r in Server.objects.all():
+        Server.objects.filter(id=r.id).update(score=score(r.host, r.port))
