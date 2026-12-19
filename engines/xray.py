@@ -102,3 +102,68 @@ def test_all():
     from panel.models import Server
     for r in Server.objects.all():
         Server.objects.filter(id=r.id).update(score=score(r.host, r.port))
+
+def stop():
+    global proc, active
+    if active:
+        sysproxy.set_proxy(False)
+        log("disconnected")
+    if proc: proc.terminate(); proc.wait(5)
+    proc = active = None
+
+def connect(sid, lan_user="", lan_pass=""):
+    global proc, active
+    from panel.models import Server
+    row = Server.objects.filter(id=sid).first()
+    if not row: raise ValueError("server not found")
+    if not XRAY.exists(): raise ValueError("install Xray first")
+    lan = bool(lan_user and len(lan_pass) >= 8)
+    listen = "0.0.0.0" if lan else "127.0.0.1"
+    auth = {"accounts": [{"user": lan_user, "pass": lan_pass}]} if lan else {}
+    cfg = {"log": {"loglevel": "warning"}, "outbounds": [parse(row.link)[3]], "inbounds": [
+        {"listen": listen, "port": SOCKS, "protocol": "socks", "settings": {"udp": True, **auth, **({"auth": "password"} if lan else {})}},
+        {"listen": listen, "port": HTTP, "protocol": "http", "settings": auth}]}
+    routed(cfg)
+    cfg.update({"stats": {}, "api": {"tag": "api", "listen": API, "services": ["StatsService"]},
+                "policy": {"system": {"statsOutboundUplink": True, "statsOutboundDownlink": True}}})
+    path = HOME / "config.json"
+    path.write_text(json.dumps(cfg)); path.chmod(0o600)
+    subprocess.run([XRAY, "run", "-test", "-c", path], check=True, capture_output=True)
+    stop()
+    proc = subprocess.Popen([XRAY, "run", "-c", path])
+    time.sleep(1)
+    if proc.poll() is not None:
+        proc = None
+        raise ValueError("Xray exited; is the port already in use?")
+    active = sid
+    global since
+    since = time.time()
+    log("connected: " + row.name)
+    sysproxy.set_proxy(True)
+
+def best(near=None):
+    from panel.models import Server
+    rows = list(Server.objects.exclude(score=None).order_by("score"))
+    if near and rows:
+        def gap(r):
+            try: return abs(int(ipaddress.ip_address(socket.gethostbyname(r.host))) - near)
+            except Exception: return 2**32
+        return min(rows, key=gap)
+    return rows[0] if rows else None
+
+def watchdog():
+    """Reconnect when the active server dies. LAN sharing is not restored automatically."""
+    while True:
+        time.sleep(30)
+        try:
+            if not active: continue
+            from panel.models import Server
+            r = Server.objects.get(id=active)
+            if proc.poll() is None and score(r.host, r.port, 3) is not None: continue
+            near = int(ipaddress.ip_address(socket.gethostbyname(r.host))) if mode == "fixed" else None
+            test_all()
+            log("server failed: " + r.name)
+            pick = best(near)
+            if pick: connect(pick.id)
+        except Exception as e:
+            print("watchdog:", type(e).__name__)
