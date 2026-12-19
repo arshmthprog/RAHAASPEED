@@ -167,3 +167,114 @@ def watchdog():
             if pick: connect(pick.id)
         except Exception as e:
             print("watchdog:", type(e).__name__)
+
+def install_xray():
+    """Latest official release, checked against the SHA-256 in its .dgst file."""
+    arch = {"x86_64": "64", "aarch64": "arm64-v8a", "armv7l": "arm32-v7a"}[platform.machine()]
+    url = f"https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-{arch}.zip"
+    with urlopen(url, timeout=120) as r:
+        total, data = int(r.headers.get("Content-Length") or 0), bytearray()
+        while chunk := r.read(65536):
+            data += chunk
+            if total: progress["percent"] = len(data) * 100 // total
+    data = bytes(data)
+    digest = urlopen(url + ".dgst", timeout=30).read().decode().lower()
+    if hashlib.sha256(data).hexdigest() not in digest: raise ValueError("checksum mismatch")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        if XRAY.exists(): XRAY.replace(HOME / "xray.previous")
+        for n in ("xray", "geoip.dat", "geosite.dat"): (HOME / n).write_bytes(z.read(n))
+    XRAY.chmod(0o700)
+
+def split(value=None):
+    """Read or save split-tunnel settings: mode is off, bypass (listed go direct) or only (listed use VPN)."""
+    from panel.models import Setting
+    if value: Setting.objects.update_or_create(key="split", defaults={"value": value})
+    r = Setting.objects.filter(key="split").first()
+    return r.value if r else {"mode": "off", "items": "", "iran": False}
+
+def routed(cfg):
+    s = split()
+    ips, domains = [], []
+    for x in s["items"].replace(",", " ").split():
+        try: ips.append(str(ipaddress.ip_network(x, strict=False)))
+        except ValueError:
+            x = x.lower()
+            if not all(ch.isalnum() or ch in ".-" for ch in x): raise ValueError("bad domain: " + x[:40])
+            domains.append("domain:" + x)
+    cfg["outbounds"] += [{"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]
+    rules = [{"type": "field", "ip": ["127.0.0.0/8", "0.0.0.0/8", "::1/128"], "outboundTag": "block"},
+             {"type": "field", "domain": ["full:localhost"], "outboundTag": "block"}]
+    target = {"bypass": "direct", "only": "proxy"}.get(s["mode"])
+    if s["iran"] and s["mode"] != "only":
+        rules += [{"type": "field", "domain": ["domain:ir"], "outboundTag": "direct"},
+                  {"type": "field", "ip": ["geoip:ir"], "outboundTag": "direct"}]
+    if target:
+        if domains: rules.append({"type": "field", "domain": domains, "outboundTag": target})
+        if ips: rules.append({"type": "field", "ip": ips, "outboundTag": target})
+    if s["mode"] == "only": rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
+    cfg["routing"] = {"rules": rules}
+    for i in cfg["inbounds"]: i["sniffing"] = {"enabled": True, "destOverride": ["http", "tls", "quic"]}
+    return cfg
+
+def traffic():
+    """Total bytes through the VPN outbound since this connection started."""
+    result = {"on": bool(active), "up": 0, "down": 0, "seconds": int(time.time() - since) if active else 0}
+    if active:
+        out = subprocess.run([XRAY, "api", "statsquery", "--server=" + API, "-pattern", "outbound>>>proxy>>>"], capture_output=True, text=True, timeout=3).stdout
+        for s in json.loads(out or "{}").get("stat", []):
+            result["up" if s["name"].endswith("uplink") else "down"] = int(s.get("value", 0))
+    return result
+
+def verify():
+    """Real request through the tunnel; delay in ms, or None when no traffic passes."""
+    opener = build_opener(ProxyHandler({"https": f"http://127.0.0.1:{HTTP}"}))
+    t = time.monotonic()
+    try: opener.open("https://www.gstatic.com/generate_204", timeout=8).close()
+    except Exception: return None
+    return round((time.monotonic() - t) * 1000)
+
+def smart():
+    """Try servers in score order and keep the first that really passes traffic."""
+    from panel.models import Server
+    test_all()
+    for s in Server.objects.exclude(score=None).order_by("score")[:8]:
+        try:
+            connect(s.id)
+            if verify() is not None: return
+        except Exception:
+            continue
+    stop()
+    raise ValueError("no server passed a real traffic test")
+
+progress = {"percent": None, "error": ""}
+
+def install_async():
+    if progress["percent"] is not None: return
+    progress.update(percent=0, error="")
+    def job():
+        try:
+            install_xray()
+            progress["percent"] = None
+        except Exception as e:
+            progress.update(percent=None, error=type(e).__name__ + ": " + str(e)[:100])
+    threading.Thread(target=job, daemon=True).start()
+
+def public_ip(vpn):
+    """Ask api.ipify.org which address it sees on this path."""
+    if vpn and not active: return "not connected"
+    proxy = {"https": f"http://127.0.0.1:{HTTP}"} if vpn else {}
+    try:
+        with build_opener(ProxyHandler(proxy)).open("https://api.ipify.org", timeout=8) as r: return r.read(64).decode()
+    except Exception:
+        return "unreachable"
+
+def log(text):
+    from panel.models import Event
+    Event.objects.create(text=text[:250])
+    old = Event.objects.order_by("-id").values_list("id", flat=True)[100:101]
+    if old: Event.objects.filter(id__lte=old[0]).delete()
+
+def rollback():
+    backup = HOME / "xray.previous"
+    if not backup.exists(): raise ValueError("no previous version")
+    backup.replace(XRAY)
